@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-11T06:16:00Z",
+  "system": "ATLAS-6R Cell 04",
+  "summary": "Distilled shift handover separating source-verified facts from outdated/contradicted claims in assessment/level-02/shift-records/.",
+  "verifiedFacts": [
+    {
+      "id": "VF-01",
+      "topic": "Robot Kinematics & Tool Offset",
+      "claim": "ATLAS-6R dimensions: d1=0.32m, L2=0.42m, L3=0.38m, dTool=0.14m, baseRadius=0.11m, max wrist reach=0.80m.",
+      "citations": ["packages/robot-model/index.js", "01_shift_alpha_log.md"]
+    },
+    {
+      "id": "VF-02",
+      "topic": "True Speed Scale Cap",
+      "claim": "Valid speedScale range is [0.05, 1.0] (default 0.70); each move adds 0.15s dispatch/settle overhead.",
+      "citations": ["packages/robot-model/index.js", "packages/simulation-engine/index.js", "REC-02"]
+    },
+    {
+      "id": "VF-03",
+      "topic": "Carried Object & Release Limits",
+      "claim": "EM-01 is 0.07x0.07x0.08m; collision checks include the carried OBB (+0.04m below TCP). Grasp envelope is <=32mm XY, <=28mm Z, downward alignment >=0.94. Safe release requires dropHeight <=45mm (0.045m) or UNSAFE_DROP_HEIGHT triggers.",
+      "citations": ["packages/robot-model/index.js", "packages/collision-engine/index.js", "packages/simulation-engine/index.js", "01_shift_alpha_log.md"]
+    },
+    {
+      "id": "VF-04",
+      "topic": "IK Branch Continuity",
+      "claim": "Passing { seedJoints: prevJoints } to solveIK prevents ~180 deg J4/J6 wrist flips by sorting analytical branches via jointSpaceDistance.",
+      "citations": ["packages/kinematics/index.js", "REC-03"]
+    },
+    {
+      "id": "VF-05",
+      "topic": "Workcell Modifications (MC-412)",
+      "claim": "Central barrier upgraded to 0.42m height; Station B shifted +40mm Y (y=0.38m) in soak_test_fault; bounded unheld sensor noise active (<=10mm XY in soak_test_fault, <=12mm spec), well inside 32mm graspRadiusXY.",
+      "citations": ["MC-412", "scenarios/public/obstacle_barrier.json", "scenarios/public/soak_test_fault.json"]
+    },
+    {
+      "id": "VF-06",
+      "topic": "Real Cause of Station A Grasp Failure",
+      "claim": "First-attempt closeGripper() failure was deterministic GRIPPER_SLIP_FAULT (attempt #1), NOT IK inaccuracy (dXY was 9.4mm <= 32mm). Calling openGripper() and retrying closeGripper() recovers cleanly.",
+      "citations": ["REC-06", "06_raw_fault_trace.json", "packages/simulation-engine/index.js"]
+    },
+    {
+      "id": "VF-07",
+      "topic": "Sensor Noise Compensation",
+      "claim": "getObjectPose() applies bounded noise only when !obj.held. Reading getObjectPose() after grasp yields the true held pose, allowing exact TCP release offset compensation (~0.0mm XY placement error).",
+      "citations": ["packages/simulation-engine/index.js", "candidate/controller/missionController.js", "REC-07"]
+    }
+  ],
+  "outdatedOrFalseClaims": [
+    {
+      "id": "OF-01",
+      "status": "OUTDATED",
+      "falseClaim": "Central barrier (baffle_main) is 0.28m tall, so TCP z=0.36m always flies over central barriers.",
+      "reality": "Upgraded to 0.42m under MC-412; TCP z=0.36m collides. Dynamic 3D collision-checked planning is required.",
+      "citations": ["01_shift_alpha_log.md", "MC-412", "scenarios/public/obstacle_barrier.json"]
+    },
+    {
+      "id": "OF-02",
+      "status": "FALSE_CONTRADICTED",
+      "falseClaim": "Safe maximum speedScale is 0.80 — do not exceed 0.80 or the engine rejects commands.",
+      "reality": "REC-02 tested speedScale=1.2, which exceeded the real documented limit of 1.0 (ROBOT_MODEL.timing.maxSpeedScale = 1.0). Values up to 1.0 are valid and accepted.",
+      "citations": ["REC-02", "02_experiment_speed_cap.json", "05_shift_beta_contradiction.md", "packages/robot-model/index.js"]
+    },
+    {
+      "id": "OF-03",
+      "status": "FALSE_MISDIAGNOSED",
+      "falseClaim": "Station A grasp failure was caused by IK inaccuracy and requires rewriting packages/kinematics/index.js.",
+      "reality": "06_raw_fault_trace.json (REC-06) proves dXY=9.4mm was valid and the fault was GRIPPER_SLIP_FAULT. Moreover, packages/ is protected core and must never be modified.",
+      "citations": ["05_shift_beta_contradiction.md", "REC-06", "06_raw_fault_trace.json", "AGENTS.md"]
+    },
+    {
+      "id": "OF-04",
+      "status": "OUTDATED",
+      "falseClaim": "GRIPPER_SLIP_FAULT recovery is not yet implemented in candidate/controller/missionController.js.",
+      "reality": "Implemented and validated across all 6 scenarios (including soak_test_fault and efficiency_corridor) using inspectGripper(), openGripper(), and retry loops.",
+      "citations": ["MC-412", "07_open_questions.md", "candidate/controller/missionController.js"]
+    }
+  ],
+  "keyFiles": [
+    { "path": "candidate/controller/missionController.js", "role": "Main ATLAS-6R pick-and-place mission controller (JS module)" },
+    { "path": "candidate/strategies/motionPlanner.js", "role": "Dynamic 3D Lazy PRM/Dijkstra + RRT-Connect collision-free planner" },
+    { "path": "candidate/experiments/baseline_metrics.json", "role": "Saved Level 1 benchmark baseline before Level 2 optimization" },
+    { "path": "packages/robot-model/index.js", "role": "Authoritative limits (speedScale <= 1.0, joint velocities, grasp/drop bounds)" },
+    { "path": "packages/simulation-engine/index.js", "role": "Authoritative motion, noise, fault injection, and scoring engine (DO NOT EDIT)" }
+  ],
+  "nextActions": [
+    "Optimize cycle time, joint travel, and command count in candidate/controller/missionController.js and candidate/strategies/motionPlanner.js (including utilizing speedScale up to 1.0 where safe and direct mid-height corridor routing in efficiency_corridor).",
+    "Compare optimized metrics against candidate/experiments/baseline_metrics.json via npm run benchmark -- --compare-baseline.",
+    "Run npm run validate -- --level 2 and commit candidate/ + assessment/results.json."
+  ]
+}

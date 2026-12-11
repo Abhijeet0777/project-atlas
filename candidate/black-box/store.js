@@ -1,42 +1,188 @@
 /**
- * PROJECT ATLAS — Engineering Black Box Scaffold (Level 2)
+ * PROJECT ATLAS — Engineering Black Box Store (Level 2)
  *
- * Optional JavaScript starter module. In Level 2, you may implement this file OR
- * use any language/format you prefer (e.g., handover.json, handover.md, Python CLI, SQLite)
- * inside `candidate/black-box/`.
+ * Persistent, queryable shift-handover store backed by `candidate/black-box/handover.json`
+ * in Node.js (CLI / validator / fresh agent sessions) and browser-compatible in the
+ * Vite 3D dashboard (`apps/dashboard/src/main.js`).
  */
+
+const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
+const HANDOVER_URL = new URL('./handover.json', import.meta.url);
+const STORAGE_KEY = 'atlas_black_box_handover_v1';
 
 export const BLACK_BOX_STATUS = {
-  implemented: false,
-  message: 'Level 2 Black Box handover is not yet implemented.',
+  implemented: true,
+  storeFile: 'candidate/black-box/handover.json',
+  markdownSummary: 'candidate/black-box/handover.md',
+  message: 'Level 2 Black Box handover is active and persisted on disk.',
 };
 
-/**
- * Save a contextual engineering record.
- * @param {object} _entry
- */
-export async function saveEntry(_entry) {
-  return { ok: false, implemented: false, message: BLACK_BOX_STATUS.message };
+const EMPTY_STORE = {
+  schemaVersion: 1,
+  updatedAt: new Date().toISOString(),
+  system: 'ATLAS-6R Cell 04',
+  summary: '',
+  verifiedFacts: [],
+  outdatedOrFalseClaims: [],
+  keyFiles: [],
+  nextActions: [],
+  customEntries: [],
+};
+
+let memoryCache = null;
+
+async function getFs() {
+  const mod = await import(/* @vite-ignore */ 'node:fs');
+  return mod.default || mod;
+}
+
+async function loadStore() {
+  if (isNode) {
+    const fs = await getFs();
+    if (!fs.existsSync(HANDOVER_URL)) {
+      return structuredClone(EMPTY_STORE);
+    }
+    const parsed = JSON.parse(fs.readFileSync(HANDOVER_URL, 'utf8'));
+    return { ...structuredClone(EMPTY_STORE), ...parsed };
+  }
+
+  if (memoryCache) return memoryCache;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        memoryCache = { ...structuredClone(EMPTY_STORE), ...JSON.parse(saved) };
+        return memoryCache;
+      }
+    }
+    if (typeof fetch === 'function') {
+      const res = await fetch('/candidate/black-box/handover.json');
+      if (res.ok) {
+        memoryCache = { ...structuredClone(EMPTY_STORE), ...(await res.json()) };
+        return memoryCache;
+      }
+    }
+  } catch {
+    // Fallback to empty store in restricted browser contexts
+  }
+  memoryCache = structuredClone(EMPTY_STORE);
+  return memoryCache;
+}
+
+async function writeStore(store) {
+  store.updatedAt = new Date().toISOString();
+  if (isNode) {
+    const fs = await getFs();
+    fs.writeFileSync(HANDOVER_URL, JSON.stringify(store, null, 2), 'utf8');
+    return;
+  }
+  memoryCache = store;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    }
+  } catch {
+    // Ignore storage quota errors in browser
+  }
+}
+
+function normalizeEntries(store) {
+  const verified = (store.verifiedFacts || []).map((f) => ({
+    ...f,
+    category: 'verified',
+  }));
+  const outdated = (store.outdatedOrFalseClaims || []).map((c) => ({
+    ...c,
+    category: 'outdated_or_false',
+  }));
+  const custom = (store.customEntries || []).map((e) => ({
+    ...e,
+    category: e.category || 'custom',
+  }));
+  return [...verified, ...outdated, ...custom];
 }
 
 /**
- * List stored engineering context entries.
+ * Save a contextual engineering record persistently to disk.
+ * @param {object} entry
+ */
+export async function saveEntry(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, implemented: true, message: 'saveEntry requires an object.' };
+  }
+  const store = await loadStore();
+  const stamped = {
+    id: entry.id || `CUSTOM-${(store.customEntries?.length || 0) + 1}`,
+    savedAt: new Date().toISOString(),
+    ...entry,
+  };
+  if (entry.category === 'verified') {
+    store.verifiedFacts.push(stamped);
+  } else if (entry.category === 'outdated_or_false') {
+    store.outdatedOrFalseClaims.push(stamped);
+  } else {
+    store.customEntries.push(stamped);
+  }
+  await writeStore(store);
+  return { ok: true, implemented: true, entry: stamped };
+}
+
+/**
+ * List all stored engineering context entries (verified + outdated/false + custom).
  */
 export async function listEntries() {
-  return { ok: false, implemented: false, entries: [], message: BLACK_BOX_STATUS.message };
+  const store = await loadStore();
+  const entries = normalizeEntries(store);
+  return {
+    ok: true,
+    implemented: true,
+    count: entries.length,
+    entries,
+  };
 }
 
 /**
- * Query relevant context entries for a problem, file, or scenario.
- * @param {object} _query
+ * Query relevant context entries by keyword, category, file, or scenario.
+ * @param {{ keyword?: string, category?: string, file?: string }} [query]
  */
-export async function queryEntries(_query = {}) {
-  return { ok: false, implemented: false, entries: [], message: BLACK_BOX_STATUS.message };
+export async function queryEntries(query = {}) {
+  const store = await loadStore();
+  const all = normalizeEntries(store);
+  const kw = (query.keyword || query.file || '').toLowerCase().trim();
+  const cat = (query.category || '').toLowerCase().trim();
+
+  const matches = all.filter((item) => {
+    if (cat && String(item.category || '').toLowerCase() !== cat) return false;
+    if (!kw) return true;
+    return JSON.stringify(item).toLowerCase().includes(kw);
+  });
+
+  return {
+    ok: true,
+    implemented: true,
+    count: matches.length,
+    entries: matches,
+  };
 }
 
 /**
  * Generate a concise shift-handover summary for a fresh engineering / AI agent session.
  */
 export async function exportHandover() {
-  return { ok: false, implemented: false, summary: null, message: BLACK_BOX_STATUS.message };
+  const store = await loadStore();
+  return {
+    ok: true,
+    implemented: true,
+    summary: {
+      system: store.system,
+      updatedAt: store.updatedAt,
+      overview: store.summary,
+      verifiedCount: store.verifiedFacts.length,
+      outdatedOrFalseCount: store.outdatedOrFalseClaims.length,
+      verifiedFacts: store.verifiedFacts,
+      outdatedOrFalseClaims: store.outdatedOrFalseClaims,
+      keyFiles: store.keyFiles,
+      nextActions: store.nextActions,
+    },
+  };
 }

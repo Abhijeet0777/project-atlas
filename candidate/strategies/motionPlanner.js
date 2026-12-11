@@ -6,11 +6,11 @@
  *
  * Strategy:
  *   1. Direct swept collision check between start and goal joint configs.
- *   2. Workspace- and obstacle-aware Lazy PRM / Dijkstra using analytical IK
- *      branches + swept collision validation, minimizing predicted motion time.
- *   3. Deterministic seeded Bidirectional RRT-Connect fallback in 6-DOF joint space
- *      for arbitrary tight corridors or non-top-down wrist postures.
- *   4. Greedy shortcut smoothing to eliminate redundant intermediate waypoints.
+ *   2. Best-cost 1-hop corridor/clearance search (sorted by predicted duration +
+ *      joint travel so the first valid 1-hop path is cost-optimal).
+ *   3. Workspace- and obstacle-aware Lazy PRM / Dijkstra for multi-hop detours.
+ *   4. Deterministic seeded Bidirectional RRT-Connect fallback in 6-DOF joint space.
+ *   5. Greedy shortcut smoothing to eliminate redundant intermediate waypoints.
  */
 
 const DEFAULT_SAFETY_MARGIN = 0.004;
@@ -44,16 +44,16 @@ function jointDist(qA, qB) {
 }
 
 /**
- * Predict trapezoidal joint-space move duration + command overhead.
- * Used as edge weight in Dijkstra so the planner naturally trades off
- * fewer waypoints vs shorter joint motion.
+ * Predict trapezoidal joint-space move duration + command overhead (+ small joint-travel tie-breaker).
  */
-export function estimateMoveCost(qA, qB, robotSpec, speedScale = 0.85) {
+export function estimateMoveCost(qA, qB, robotSpec, speedScale = 1.0) {
   const jointsSpec = robotSpec.joints;
   const overhead = robotSpec.timing?.moveCommandOverhead ?? 0.15;
   let maxTime = 0;
+  let sumDq = 0;
   for (let i = 0; i < 6; i++) {
     const dq = Math.abs(qB[i] - qA[i]);
+    sumDq += dq;
     if (dq < 1e-9) continue;
     const vMax = jointsSpec[i].maxVelocity * speedScale;
     const aMax = jointsSpec[i].maxAcceleration * speedScale;
@@ -61,7 +61,19 @@ export function estimateMoveCost(qA, qB, robotSpec, speedScale = 0.85) {
     const t = dq <= dAccel ? 2 * Math.sqrt(dq / aMax) : dq / vMax + vMax / aMax;
     if (t > maxTime) maxTime = t;
   }
-  return maxTime + overhead;
+  return maxTime + overhead + 0.015 * sumDq;
+}
+
+/**
+ * Sum predicted move costs along a joint-space waypoint sequence.
+ */
+export function estimatePathCost(path, robotSpec, speedScale = 1.0) {
+  if (!path || path.length < 2) return Infinity;
+  let total = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    total += estimateMoveCost(path[i], path[i + 1], robotSpec, speedScale);
+  }
+  return total;
 }
 
 /**
@@ -110,13 +122,13 @@ function generateCandidatePoints(pStart, pGoal, env) {
   const add = (p) => points.push(clampPt(p));
 
   // 1. Vertical escape / approach points directly above start & goal
-  for (const dz of [0.12, 0.24, 0.38, 0.52]) {
+  for (const dz of [0.10, 0.22, 0.36, 0.50]) {
     add([pStart[0], pStart[1], pStart[2] + dz]);
     add([pGoal[0], pGoal[1], pGoal[2] + dz]);
   }
 
-  // 2. Chord subdivisions at varied elevations
-  const heights = [0.22, 0.34, 0.46, 0.58, 0.70, 0.82];
+  // 2. Chord subdivisions at varied elevations (includes mid-height efficiency corridor)
+  const heights = [0.22, 0.30, 0.36, 0.42, 0.46, 0.52, 0.58, 0.70, 0.82];
   for (const frac of [0.25, 0.5, 0.75]) {
     const cx = pStart[0] + (pGoal[0] - pStart[0]) * frac;
     const cy = pStart[1] + (pGoal[1] - pStart[1]) * frac;
@@ -131,10 +143,10 @@ function generateCandidatePoints(pStart, pGoal, env) {
   const dThShort = wrapAngle(thGoal - thStart);
   const dThLong = dThShort >= 0 ? dThShort - 2 * Math.PI : dThShort + 2 * Math.PI;
 
-  const radii = [0.24, 0.32, 0.42, 0.52, 0.62, 0.70];
-  const cylHeights = [0.24, 0.38, 0.54, 0.70];
+  const radii = [0.24, 0.32, 0.40, 0.48, 0.56, 0.64, 0.70];
+  const cylHeights = [0.20, 0.32, 0.40, 0.52, 0.66];
 
-  for (const frac of [0.2, 0.4, 0.5, 0.6, 0.8]) {
+  for (const frac of [0.25, 0.5, 0.75]) {
     const th = thStart + dThShort * frac;
     const cosT = Math.cos(th);
     const sinT = Math.sin(th);
@@ -145,7 +157,7 @@ function generateCandidatePoints(pStart, pGoal, env) {
     }
   }
 
-  // Also include a few points along the opposite angular arc in case front corridor is walled off
+  // Opposite angular arc fallback
   for (const frac of [0.25, 0.5, 0.75]) {
     const th = thStart + dThLong * frac;
     const cosT = Math.cos(th);
@@ -157,8 +169,8 @@ function generateCandidatePoints(pStart, pGoal, env) {
     }
   }
 
-  // 4. Obstacle-specific clearance shell points (top, inner, outer, lateral)
-  const obsClear = 0.14;
+  // 4. Obstacle-specific clearance shell points (top, bottom-corridor, inner, outer, lateral)
+  const obsClear = 0.13;
   for (const obs of env.obstacles || []) {
     const [ox, oy, oz] = obs.position;
     let hx, hy, hz;
@@ -177,8 +189,12 @@ function generateCandidatePoints(pStart, pGoal, env) {
     }
 
     const topZ = oz + hz;
-    add([ox, oy, topZ + 0.13]);
-    add([ox, oy, topZ + 0.22]);
+    const botZ = oz - hz;
+    add([ox, oy, topZ + 0.11]);
+    add([ox, oy, topZ + 0.18]);
+    if (botZ > 0.25) {
+      add([ox, oy, botZ - 0.14]);
+    }
 
     const rObs = Math.hypot(ox, oy);
     const ux = rObs > 1e-5 ? ox / rObs : 1;
@@ -186,14 +202,12 @@ function generateCandidatePoints(pStart, pGoal, env) {
     const radialPad = Math.hypot(hx, hy) + obsClear;
 
     for (const zTest of [
-      clamp(Math.min(pStart[2], pGoal[2]) + 0.10, 0.18, 0.75),
+      clamp(Math.min(pStart[2], pGoal[2]) + 0.08, 0.16, 0.75),
       clamp(oz, 0.20, 0.75),
-      clamp(topZ + 0.12, 0.25, 0.90),
+      clamp(topZ + 0.10, 0.25, 0.90),
     ]) {
-      // Inner (toward base) & outer (away from base)
       add([ox - ux * radialPad, oy - uy * radialPad, zTest]);
       add([ox + ux * radialPad, oy + uy * radialPad, zTest]);
-      // Cardinal XY sides
       add([ox - (hx + obsClear), oy, zTest]);
       add([ox + (hx + obsClear), oy, zTest]);
       add([ox, oy - (hy + obsClear), zTest]);
@@ -207,29 +221,30 @@ function generateCandidatePoints(pStart, pGoal, env) {
 /**
  * Convert 3D candidate points into deduplicated collision-free joint configurations.
  */
-function buildRoadmapNodes(tools, qStart, qGoal, candidatePoints, yawMid, safetyMargin) {
+function buildRoadmapNodes(tools, qStart, qGoal, candidatePoints, yawHint, safetyMargin) {
   const nodes = [qStart, qGoal];
 
   const tryAddJoints = (q) => {
     for (const existing of nodes) {
-      if (maxJointDiff(existing, q) < 0.08) return;
+      if (maxJointDiff(existing, q) < 0.07) return false;
     }
     if (isConfigFree(tools, q, safetyMargin)) {
       nodes.push(q);
+      return true;
     }
+    return false;
   };
 
   for (const pt of candidatePoints) {
-    // Solve using qStart as seed (keeps continuous branch from start)
-    const ikStart = tools.solveIK({ position: pt, yaw: yawMid }, { seedJoints: qStart });
+    const ikStart = tools.solveIK({ position: pt, yaw: yawHint }, { seedJoints: qStart });
     if (ikStart.ok) {
       const sols = ikStart.data.allSolutions || [{ joints: ikStart.data.joints }];
-      for (let k = 0; k < Math.min(2, sols.length); k++) {
-        tryAddJoints(sols[k].joints);
+      // Prefer continuous branch closest to seed; only try alternate branch if primary collides
+      if (!tryAddJoints(sols[0].joints) && sols.length > 1) {
+        tryAddJoints(sols[1].joints);
       }
     }
-    // Also solve using qGoal as seed in case goal lies on a different shoulder/elbow branch
-    const ikGoal = tools.solveIK({ position: pt, yaw: yawMid }, { seedJoints: qGoal });
+    const ikGoal = tools.solveIK({ position: pt, yaw: yawHint }, { seedJoints: qGoal });
     if (ikGoal.ok) {
       tryAddJoints(ikGoal.data.joints);
     }
@@ -239,34 +254,57 @@ function buildRoadmapNodes(tools, qStart, qGoal, candidatePoints, yawMid, safety
 }
 
 /**
+ * Search for the minimum-cost valid 1-hop path `[qStart, qMid, qGoal]` among roadmap nodes.
+ * Guarantees we don't settle for a high-cost 1-hop detour when a shorter corridor exists.
+ */
+function findBestOneHopPath(tools, nodes, qStart, qGoal, robotSpec, speedScale, safetyMargin) {
+  const ranked = [];
+  for (let i = 2; i < nodes.length; i++) {
+    const qMid = nodes[i];
+    const totalCost =
+      estimateMoveCost(qStart, qMid, robotSpec, speedScale) +
+      estimateMoveCost(qMid, qGoal, robotSpec, speedScale);
+    ranked.push({ qMid, totalCost });
+  }
+  ranked.sort((a, b) => a.totalCost - b.totalCost);
+
+  const maxChecks = Math.min(ranked.length, 150);
+  for (let i = 0; i < maxChecks; i++) {
+    const { qMid } = ranked[i];
+    if (
+      isSegmentFree(tools, qStart, qMid, safetyMargin) &&
+      isSegmentFree(tools, qMid, qGoal, safetyMargin)
+    ) {
+      return [qStart, qMid, qGoal];
+    }
+  }
+  return null;
+}
+
+/**
  * Lazy Dijkstra over a K-NN roadmap in joint space.
- * Optimistically finds the minimum-duration path, validates its edges with swept
- * collision checks, blacklists colliding edges, and repeats until a verified path is found.
  */
 function searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin) {
   const n = nodes.length;
   const startIdx = 0;
   const goalIdx = 1;
 
-  // Build adjacency list with optimistic joint-duration costs
   const adj = Array.from({ length: n }, () => []);
-  const edgeCache = new Map(); // "u:v" -> boolean (true=free, false=colliding)
+  const edgeCache = new Map();
   const blockedEdges = new Set();
-
   const edgeKey = (u, v) => (u < v ? `${u}:${v}` : `${v}:${u}`);
 
   for (let i = 0; i < n; i++) {
     const isTerminal = i === startIdx || i === goalIdx;
-    const maxK = isTerminal ? Math.min(32, n - 1) : Math.min(18, n - 1);
+    const maxK = isTerminal ? Math.min(34, n - 1) : Math.min(18, n - 1);
     const dists = [];
     for (let j = 0; j < n; j++) {
       if (i === j) continue;
-      if (i === startIdx && j === goalIdx) continue; // direct edge already tested
-      if (i === goalIdx && j === startIdx) continue;
+      if ((i === startIdx && j === goalIdx) || (i === goalIdx && j === startIdx)) continue;
       const cost = estimateMoveCost(nodes[i], nodes[j], robotSpec, speedScale);
       dists.push({ j, cost, jd: jointDist(nodes[i], nodes[j]) });
     }
-    dists.sort((a, b) => a.jd - b.jd);
+    dists.sort((a, b) => a.cost - b.cost);
     for (let k = 0; k < maxK; k++) {
       const { j, cost } = dists[k];
       adj[i].push({ to: j, cost });
@@ -274,7 +312,6 @@ function searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin) {
     }
   }
 
-  // Deduplicate adjacency entries per node
   for (let i = 0; i < n; i++) {
     const seen = new Set();
     adj[i] = adj[i].filter((e) => {
@@ -288,7 +325,6 @@ function searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin) {
   let edgeChecks = 0;
 
   while (edgeChecks < maxEdgeChecks) {
-    // Dijkstra from startIdx to goalIdx skipping blockedEdges
     const dist = new Float64Array(n).fill(Infinity);
     const prev = new Int32Array(n).fill(-1);
     const visited = new Uint8Array(n);
@@ -317,18 +353,14 @@ function searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin) {
       }
     }
 
-    if (!Number.isFinite(dist[goalIdx])) {
-      return null; // Graph disconnected
-    }
+    if (!Number.isFinite(dist[goalIdx])) return null;
 
-    // Reconstruct candidate path
     const idxPath = [];
     for (let cur = goalIdx; cur !== -1; cur = prev[cur]) {
       idxPath.push(cur);
     }
     idxPath.reverse();
 
-    // Validate edges along candidate path (lazily)
     let allClear = true;
     for (let k = 0; k < idxPath.length - 1; k++) {
       const u = idxPath[k];
@@ -493,7 +525,7 @@ export function shortcutJointPath(tools, path, safetyMargin = DEFAULT_SAFETY_MAR
  */
 export function planJointPath(tools, qStart, qGoal, env, options = {}) {
   const safetyMargin = options.safetyMargin ?? DEFAULT_SAFETY_MARGIN;
-  const speedScale = options.speedScale ?? 0.85;
+  const speedScale = options.speedScale ?? 1.0;
   const yawHint = options.yawHint ?? 0;
   const robotSpec = tools.getRobotSpec();
 
@@ -506,26 +538,33 @@ export function planJointPath(tools, qStart, qGoal, env, options = {}) {
     return { ok: true, path: [qStart, qGoal], strategy: 'direct' };
   }
 
-  // 2. Structured workspace + obstacle-aware Lazy PRM / Dijkstra
+  // 2. Build candidate nodes from workspace + obstacle geometry
   const pStart = tools.computeFK(qStart).data.tcp.position;
   const pGoal = tools.computeFK(qGoal).data.tcp.position;
   const candidatePoints = generateCandidatePoints(pStart, pGoal, env);
   const nodes = buildRoadmapNodes(tools, qStart, qGoal, candidatePoints, yawHint, safetyMargin);
-  const roadmapPath = searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin);
 
+  // 3. Cost-optimal 1-hop corridor check (finds shortest-time/lowest-joint 2-segment detour)
+  const oneHop = findBestOneHopPath(tools, nodes, qStart, qGoal, robotSpec, speedScale, safetyMargin);
+  if (oneHop) {
+    return { ok: true, path: oneHop, strategy: 'optimal-1hop' };
+  }
+
+  // 4. Multi-hop Lazy PRM / Dijkstra
+  const roadmapPath = searchLazyRoadmap(tools, nodes, robotSpec, speedScale, safetyMargin);
   if (roadmapPath) {
     const smoothed = shortcutJointPath(tools, roadmapPath, safetyMargin);
     return { ok: true, path: smoothed, strategy: 'lazy-roadmap' };
   }
 
-  // 3. Deterministic 6-DOF RRT-Connect fallback
+  // 5. Deterministic 6-DOF RRT-Connect fallback
   const rrtPath = rrtConnectFallback(tools, qStart, qGoal, robotSpec, safetyMargin);
   if (rrtPath) {
     const smoothed = shortcutJointPath(tools, rrtPath, safetyMargin);
     return { ok: true, path: smoothed, strategy: 'rrt-connect' };
   }
 
-  // 4. Last-resort retry with zero extra safety margin if tight clearance blocked 4mm margin
+  // 6. Retry with zero extra safety margin if tight clearance blocked 4mm margin
   if (safetyMargin > 0) {
     return planJointPath(tools, qStart, qGoal, env, { ...options, safetyMargin: 0 });
   }

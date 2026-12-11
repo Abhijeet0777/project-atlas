@@ -1,20 +1,23 @@
 /**
- * PROJECT ATLAS — Fault-Resilient Dynamic Mission Controller
+ * PROJECT ATLAS — Fault-Resilient, Efficiency-Optimized Mission Controller (Level 2)
  *
  * Reads workspace, platforms, obstacles, target object, and destination
  * dynamically via `tools.scanEnvironment()` and `tools.getObjectPose()`.
- * Plans collision-free 3D joint-space trajectories (with carried-box swept
- * collision checking after grasp), handles bounded sensor uncertainty, and
- * recovers cleanly from transient GRIPPER_SLIP_FAULT events.
+ * Uses full legal joint speed (`speedScale = 1.0`), cost-optimal 1-hop / Lazy PRM
+ * collision-free planning, shortcut smoothing across pick/place terminals to
+ * remove redundant stops when swept clearances allow, and recovers cleanly from
+ * sensor noise and GRIPPER_SLIP_FAULT.
  *
- * Pure ES module (no Node `fs` imports) so it executes identically in both
- * the browser 3D dashboard and the headless CLI simulator.
+ * Pure ES module (no Node `fs` imports) so it runs identically in both the
+ * browser 3D dashboard and the headless CLI simulator.
  */
 
 import {
+  estimatePathCost,
   isConfigFree,
   isSegmentFree,
   planJointPath,
+  shortcutJointPath,
 } from '../strategies/motionPlanner.js';
 
 function mat3Vec(M, v) {
@@ -44,7 +47,7 @@ function resolveApproachPair(tools, terminalPos, yaw, seedJoints, safetyMargin =
   }
 
   const termBranches = ikTerm.data.allSolutions || [{ joints: ikTerm.data.joints }];
-  const dzCandidates = [0.11, 0.08, 0.15, 0.06, 0.20];
+  const dzCandidates = [0.06, 0.09, 0.12, 0.16, 0.20];
 
   for (const sol of termBranches) {
     const qTerm = sol.joints;
@@ -74,7 +77,7 @@ function resolveApproachPair(tools, terminalPos, yaw, seedJoints, safetyMargin =
  * Find a collision-free vertical lift configuration directly above `fromJoints`.
  */
 function findPostPickLift(tools, fromJoints, fromTcpPos, yaw) {
-  const dzCandidates = [0.11, 0.08, 0.15, 0.06, 0.20, 0.28];
+  const dzCandidates = [0.11, 0.08, 0.15, 0.06, 0.20];
   for (const dz of dzCandidates) {
     const liftPos = [fromTcpPos[0], fromTcpPos[1], fromTcpPos[2] + dz];
     const ik = tools.solveIK({ position: liftPos, yaw }, { seedJoints: fromJoints });
@@ -112,7 +115,7 @@ export async function runMission(tools, context = {}) {
 
   if (!targetId || !dest) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: 'Missing target object or destination in environment scan.',
       missionStatus: tools.getMissionStatus().data,
@@ -122,7 +125,7 @@ export async function runMission(tools, context = {}) {
   const objRes = tools.getObjectPose(targetId);
   if (!objRes.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: objRes.message,
       missionStatus: tools.getMissionStatus().data,
@@ -130,64 +133,64 @@ export async function runMission(tools, context = {}) {
   }
 
   const targetObj = objRes.data;
-  const pickYaw = targetObj.yaw ?? 0;
+  // When destination does not constrain yaw, pick at current yaw=0 to avoid extra J6 twist
+  const pickYaw = dest.yawTolerance != null ? (targetObj.yaw ?? 0) : 0;
 
-  // Ensure gripper starts open
   if (initState.gripper?.state !== 'open') {
     tools.openGripper();
   }
 
-  // 1. Resolve pre-pick & pick joint configurations
+  // 1. Resolve pick configuration (plus pre-pick fallback)
   const pickPair = resolveApproachPair(tools, targetObj.position, pickYaw, initState.joints, 0);
   if (!pickPair.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: pickPair.message,
       missionStatus: tools.getMissionStatus().data,
     };
   }
 
-  // 2. Plan collision-free path from initial pose to pre-pick
-  const approachSpeed = 0.85;
-  const precisionSpeed = 0.70;
-  const transferSpeed = 0.85;
+  const maxSpeed = tools.getRobotSpec().timing?.maxSpeedScale ?? 1.0;
 
-  const approachPlan = planJointPath(tools, initState.joints, pickPair.qPre, env, {
+  // 2. Plan approach directly to pick pose (or fall back via pre-pick if needed)
+  let fullApproachPath = null;
+  let approachStrategy = 'direct-to-pick';
+
+  const directApp = planJointPath(tools, initState.joints, pickPair.qTerm, env, {
     yawHint: pickYaw,
-    speedScale: approachSpeed,
+    speedScale: maxSpeed,
+    safetyMargin: 0.003,
   });
-  if (!approachPlan.ok) {
-    return {
-      controller: 'atlas-dynamic-planner-v1',
-      ok: false,
-      error: `Approach planning failed: ${approachPlan.message}`,
-      missionStatus: tools.getMissionStatus().data,
-    };
+  if (directApp.ok) {
+    fullApproachPath = directApp.path;
+    approachStrategy = directApp.strategy;
+  } else {
+    const approachPlan = planJointPath(tools, initState.joints, pickPair.qPre, env, {
+      yawHint: pickYaw,
+      speedScale: maxSpeed,
+    });
+    if (!approachPlan.ok) {
+      return {
+        controller: 'atlas-optimized-planner-v2',
+        ok: false,
+        error: `Approach planning failed: ${approachPlan.message}`,
+        missionStatus: tools.getMissionStatus().data,
+      };
+    }
+    approachStrategy = approachPlan.strategy;
+    fullApproachPath = shortcutJointPath(tools, [...approachPlan.path, pickPair.qTerm], 0.002);
   }
 
-  // Publish approach preview path for 3D dashboard
-  const previewWaypoints = approachPlan.path.map((q) => tools.computeFK(q).data.tcp.position);
-  previewWaypoints.push(targetObj.position);
+  const previewWaypoints = fullApproachPath.map((q) => tools.computeFK(q).data.tcp.position);
   tools.setPlannedPath(previewWaypoints);
 
-  // Execute approach to pre-pick, then descend to pick pose
-  const moveApp = executeJointWaypoints(tools, approachPlan.path, approachSpeed);
+  const moveApp = executeJointWaypoints(tools, fullApproachPath, maxSpeed);
   if (!moveApp.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: `Approach move failed: ${moveApp.message}`,
-      missionStatus: tools.getMissionStatus().data,
-    };
-  }
-
-  const movePick = tools.moveJoints(pickPair.qTerm, { speedScale: precisionSpeed });
-  if (!movePick.ok) {
-    return {
-      controller: 'atlas-dynamic-planner-v1',
-      ok: false,
-      error: `Pick descent failed: ${movePick.message}`,
       missionStatus: tools.getMissionStatus().data,
     };
   }
@@ -207,7 +210,6 @@ export async function runMission(tools, context = {}) {
       break;
     }
 
-    // Open jaws cleanly before retrying on slip fault or missed grasp
     tools.openGripper();
 
     if (closeRes.code === 'OBJECT_NOT_IN_RANGE') {
@@ -215,11 +217,11 @@ export async function runMission(tools, context = {}) {
       if (refreshed.ok) {
         const curJoints = tools.getJointPositions().data;
         const ikFix = tools.solveIK(
-          { position: refreshed.data.position, yaw: refreshed.data.yaw ?? pickYaw },
+          { position: refreshed.data.position, yaw: pickYaw },
           { seedJoints: curJoints }
         );
         if (ikFix.ok && isSegmentFree(tools, curJoints, ikFix.data.joints, 0)) {
-          tools.moveJoints(ikFix.data.joints, { speedScale: 0.5 });
+          tools.moveJoints(ikFix.data.joints, { speedScale: 0.7 });
         }
       }
     }
@@ -227,14 +229,14 @@ export async function runMission(tools, context = {}) {
 
   if (!grasped) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: `Failed to grasp "${targetId}" after ${graspAttempts} attempts.`,
       missionStatus: tools.getMissionStatus().data,
     };
   }
 
-  // 4. Measure in-hand object offset (zeroes out pre-grasp sensor noise if held reading is exact)
+  // 4. Measure true in-hand offset to eliminate bounded pre-grasp sensor noise
   const heldObj = tools.getObjectPose(targetId).data;
   const postGraspJoints = tools.getJointPositions().data;
   const fkGrasp = tools.computeFK(postGraspJoints).data;
@@ -249,29 +251,13 @@ export async function runMission(tools, context = {}) {
     localOffsetTcp = mat3TransposeVec(fkGrasp.tcp.orientation.rotationMatrix, diffWorld);
   }
 
-  // 5. Lift cleanly above source station (carried-box collision is now active!)
-  const liftRes = findPostPickLift(tools, postGraspJoints, fkGrasp.tcp.position, pickYaw);
-  let carryStartJoints = postGraspJoints;
-  if (liftRes.ok) {
-    const moveLift = tools.moveJoints(liftRes.qLift, { speedScale: precisionSpeed });
-    if (!moveLift.ok) {
-      return {
-        controller: 'atlas-dynamic-planner-v1',
-        ok: false,
-        error: `Post-pick lift failed: ${moveLift.message}`,
-        missionStatus: tools.getMissionStatus().data,
-      };
-    }
-    carryStartJoints = liftRes.qLift;
-  }
-
-  // 6. Compute noise-compensated destination release TCP pose
+  // 5. Compute noise-compensated destination release TCP pose
   const releaseYaw = dest.yawTolerance != null ? (dest.yaw ?? 0) : pickYaw;
   const releasePoseFrame = tools.createTopDownPose([0, 0, 0], releaseYaw);
   const worldOffsetAtRelease = mat3Vec(releasePoseFrame.orientation.rotationMatrix, localOffsetTcp);
   const objHeight = heldObj.size?.[2] ?? 0.08;
   const surfaceZ = dest.surfaceZ ?? (dest.position[2] - objHeight * 0.5);
-  const targetReleaseObjZ = surfaceZ + objHeight * 0.5 + 0.004; // 4mm above resting surface (safe drop <= 45mm)
+  const targetReleaseObjZ = surfaceZ + objHeight * 0.5 + 0.004;
 
   const placeTcpPos = [
     dest.position[0] - worldOffsetAtRelease[0],
@@ -279,62 +265,89 @@ export async function runMission(tools, context = {}) {
     targetReleaseObjZ - worldOffsetAtRelease[2],
   ];
 
-  const placePair = resolveApproachPair(tools, placeTcpPos, releaseYaw, carryStartJoints, 0);
+  const placePair = resolveApproachPair(tools, placeTcpPos, releaseYaw, postGraspJoints, 0);
   if (!placePair.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: `Place IK resolution failed: ${placePair.message}`,
       missionStatus: tools.getMissionStatus().data,
     };
   }
 
-  // 7. Plan collision-free carry trajectory (with carried box OBB checked at every step)
-  const carryPlan = planJointPath(tools, carryStartJoints, placePair.qPre, env, {
-    yawHint: releaseYaw,
-    speedScale: transferSpeed,
-  });
-  if (!carryPlan.ok) {
-    return {
-      controller: 'atlas-dynamic-planner-v1',
-      ok: false,
-      error: `Carry planning failed: ${carryPlan.message}`,
-      missionStatus: tools.getMissionStatus().data,
-    };
+  // 6. Plan complete carried-object trajectory from `postGraspJoints` to `placePair.qTerm`
+  //    Accept direct or 1-hop (`path.length <= 3`) immediately; otherwise compare against
+  //    lifted pre-place routing + shortcut smoothing and pick the lower-cost path.
+  let fullCarryPath = null;
+  let carryStrategy = 'direct-to-place';
+
+  if (isSegmentFree(tools, postGraspJoints, placePair.qTerm, 0.004)) {
+    fullCarryPath = [postGraspJoints, placePair.qTerm];
+  } else {
+    const directPlanner = planJointPath(tools, postGraspJoints, placePair.qTerm, env, {
+      yawHint: releaseYaw,
+      speedScale: maxSpeed,
+      safetyMargin: 0.003,
+    });
+    if (directPlanner.ok && directPlanner.path.length <= 3) {
+      fullCarryPath = directPlanner.path;
+      carryStrategy = directPlanner.strategy;
+    } else {
+      const liftRes = findPostPickLift(tools, postGraspJoints, fkGrasp.tcp.position, pickYaw);
+      const liftStart = liftRes.ok ? liftRes.qLift : postGraspJoints;
+      const carryPlan = planJointPath(tools, liftStart, placePair.qPre, env, {
+        yawHint: releaseYaw,
+        speedScale: maxSpeed,
+      });
+      if (carryPlan.ok) {
+        const rawCarry = liftRes.ok
+          ? [postGraspJoints, ...carryPlan.path, placePair.qTerm]
+          : [...carryPlan.path, placePair.qTerm];
+        const smoothedLifted = shortcutJointPath(tools, rawCarry, 0.002);
+        const spec = tools.getRobotSpec();
+        const liftedCost = estimatePathCost(smoothedLifted, spec, maxSpeed);
+        const directCost = directPlanner.ok ? estimatePathCost(directPlanner.path, spec, maxSpeed) : Infinity;
+        if (liftedCost <= directCost) {
+          fullCarryPath = smoothedLifted;
+          carryStrategy = carryPlan.strategy;
+        } else {
+          fullCarryPath = directPlanner.path;
+          carryStrategy = directPlanner.strategy;
+        }
+      } else if (directPlanner.ok) {
+        fullCarryPath = directPlanner.path;
+        carryStrategy = directPlanner.strategy;
+      } else {
+        return {
+          controller: 'atlas-optimized-planner-v2',
+          ok: false,
+          error: `Carry planning failed: ${carryPlan.message}`,
+          missionStatus: tools.getMissionStatus().data,
+        };
+      }
+    }
   }
 
-  const fullTransferPreview = [
+  tools.setPlannedPath([
     ...previewWaypoints,
-    ...carryPlan.path.map((q) => tools.computeFK(q).data.tcp.position),
-    placeTcpPos,
-  ];
-  tools.setPlannedPath(fullTransferPreview);
+    ...fullCarryPath.map((q) => tools.computeFK(q).data.tcp.position),
+  ]);
 
-  const moveCarry = executeJointWaypoints(tools, carryPlan.path, transferSpeed);
+  const moveCarry = executeJointWaypoints(tools, fullCarryPath, maxSpeed);
   if (!moveCarry.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: `Carry move failed: ${moveCarry.message}`,
       missionStatus: tools.getMissionStatus().data,
     };
   }
 
-  // 8. Descend to release pose and open gripper
-  const movePlace = tools.moveJoints(placePair.qTerm, { speedScale: precisionSpeed });
-  if (!movePlace.ok) {
-    return {
-      controller: 'atlas-dynamic-planner-v1',
-      ok: false,
-      error: `Place descent failed: ${movePlace.message}`,
-      missionStatus: tools.getMissionStatus().data,
-    };
-  }
-
+  // 7. Release cleanly onto Station B
   const releaseRes = tools.openGripper();
   if (!releaseRes.ok) {
     return {
-      controller: 'atlas-dynamic-planner-v1',
+      controller: 'atlas-optimized-planner-v2',
       ok: false,
       error: `Release failed: ${releaseRes.message}`,
       missionStatus: tools.getMissionStatus().data,
@@ -342,13 +355,13 @@ export async function runMission(tools, context = {}) {
   }
 
   return {
-    controller: 'atlas-dynamic-planner-v1',
+    controller: 'atlas-optimized-planner-v2',
     ok: true,
     scenarioId: env.scenarioId,
     seed: context.seed ?? env.seed,
     strategies: {
-      approach: approachPlan.strategy,
-      carry: carryPlan.strategy,
+      approach: approachStrategy,
+      carry: carryStrategy,
       graspAttempts,
     },
     missionStatus: tools.getMissionStatus().data,
