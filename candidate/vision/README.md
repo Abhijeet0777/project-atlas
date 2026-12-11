@@ -1,15 +1,57 @@
-# Level 3 Workspace — Live Prompt-Driven Object Segmentation & Localization
+# Level 3 — Live Prompt-Driven Object Segmentation & Localization
 
-This directory is reserved for **Level 3 (Independent Computer Vision Task)** — open [`assessment/level-03/TASK.md`](../../assessment/level-03/TASK.md) for the full problem statement, constraints, and expected outputs.
+Independent, non-blocking computer vision pipeline supporting **both** complete video files (`--video`) and live frame-by-frame streams (`--live`) through one core API: `VisionPipeline.process_frame(frame, timestamp_ms, description)`.
 
-Level 3 is **independent of the ATLAS-6R simulator** and has **no automated `npm run validate` check** — it is evaluated live with an unseen video or frame stream, a plain-English object description, and an evaluator-supplied VLM/LLM API key.
+---
 
-## Suggested Layout
-- `grounder.*` — Pluggable async plain-English VLM/LLM grounding adapter (configured via `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`) + offline/mock test mode
-- `segmenter_tracker.*` — Fast local segmentation, mask propagation, morphological cleaning, and spatial geometry extractor
-- `runner.*` — CLI supporting `--prompt "<description>"` with both `--video <file>` and `--live <camera|frame_dir|stream>`
-- `test_and_benchmark.*` — Synthetic mask-geometry unit test + sample clip run + CPU FPS benchmark
-- `.env.example` — Template of environment variables for evaluator live API drop-in (never commit real API keys)
-- `out/` — Sample `tracks.jsonl` and `annotated.mp4` verification artifacts
+## Architecture
 
-Update this `README.md` with exact install and run commands so the evaluator can test your pipeline in under 2 minutes.
+- **[grounder.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/grounder.py)** (`VisionGrounder`):
+  - Runs plain-English grounding on a **background daemon thread** so the per-frame segmentation loop never blocks waiting for slow VLM/LLM API responses.
+  - Supports **Live VLM API mode** (OpenAI-compatible `chat/completions` or Gemini REST `generateContent`) via `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`, and `VISION_API_FORMAT`.
+  - Includes **Offline / Mock mode** (`--grounding-mode mock` or automatic when no key is set) and **JSON replay mode** (`--grounding-file <file.json>`).
+- **[segmenter_tracker.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/segmenter_tracker.py)** (`SegmenterTracker`, `VisionPipeline`):
+  - Learns a discriminative foreground-vs-background HSV likelihood LUT + Lab distance model from the grounded region core and outer background ring.
+  - Segments each frame inside a velocity-predicted ROI (expanding to full-frame on recovery), cleans the mask with morphological open (`3×3`) + close (`5×5`) + 8-connected component filtering, rejects teleport spikes and low-confidence background noise, and computes **centroid**, **tight AABB**, **oriented bounding box**, **principal-axis angle $\theta$** (from second-order central image moments), and **area** directly from the cleaned binary mask.
+- **[runner.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/runner.py)**:
+  - Dual-mode CLI producing `out/tracks.jsonl` and `out/annotated.mp4` (mask tint, contour, AABB + OBB, centroid crosshair, principal-axis arrow, status badge, FPS, VLM sync age).
+- **[test_and_benchmark.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/test_and_benchmark.py)**:
+  - Synthetic rotated-shape geometry unit test, dual-mode sample clip test (`TRACKING` / `REACQUIRING` / `LOST`), and 240-frame CPU FPS benchmark.
+
+---
+
+## Quick Setup (< 2 Minutes)
+
+```bash
+cd /Users/abhijeetjha/project-atlas/candidate/vision
+pip3 install -r requirements.txt
+```
+
+### 1. Run Verification & CPU Benchmark
+```bash
+python3 test_and_benchmark.py
+```
+Generates `samples/demo_conveyor.mp4`, `out/tracks.jsonl`, and `out/annotated.mp4`, and verifies geometry accuracy, `LOST -> REACQUIRING -> TRACKING` recovery, and sustained CPU FPS (`>= 15 FPS`).
+
+### 2. Run on a Video File or Live Stream (Offline Mode)
+```bash
+# Video file
+python3 runner.py --prompt "the red energy module" --video samples/demo_conveyor.mp4
+
+# Live webcam (index 0)
+python3 runner.py --prompt "the red coffee mug" --live 0 --preview
+
+# Live directory of streaming frames or RTSP/HTTP MJPEG stream
+python3 runner.py --prompt "the silver wrench" --live /path/to/frames
+```
+
+### 3. Plug In a Live VLM/LLM API Key (Zero Code Edits)
+Copy `.env.example` to `.env` (or export environment variables):
+```bash
+export VISION_API_URL="https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+export VISION_API_KEY="YOUR_LIVE_KEY"
+export VISION_MODEL="gemini-2.5-flash"
+
+python3 runner.py --prompt "the person holding a backpack" --video /path/to/eval.mp4
+```
+*(Or OpenAI-compatible: `VISION_API_URL=https://api.openai.com/v1/chat/completions`, `VISION_MODEL=gpt-4o-mini`.)*
