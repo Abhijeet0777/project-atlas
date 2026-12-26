@@ -30,6 +30,7 @@ const EMPTY_STORE = {
 };
 
 let memoryCache = null;
+let pendingWrite = Promise.resolve();
 
 async function getFs() {
   const mod = await import(/* @vite-ignore */ 'node:fs');
@@ -73,7 +74,13 @@ async function writeStore(store) {
   store.updatedAt = new Date().toISOString();
   if (isNode) {
     const fs = await getFs();
-    fs.writeFileSync(HANDOVER_URL, JSON.stringify(store, null, 2), 'utf8');
+    const tempUrl = new URL(`./handover.${process.pid}.tmp`, import.meta.url);
+    try {
+      fs.writeFileSync(tempUrl, JSON.stringify(store, null, 2), 'utf8');
+      fs.renameSync(tempUrl, HANDOVER_URL);
+    } finally {
+      if (fs.existsSync(tempUrl)) fs.unlinkSync(tempUrl);
+    }
     return;
   }
   memoryCache = store;
@@ -106,8 +113,14 @@ function normalizeEntries(store) {
  * Save a contextual engineering record persistently to disk.
  * @param {object} entry
  */
-export async function saveEntry(entry) {
-  if (!entry || typeof entry !== 'object') {
+export function saveEntry(entry) {
+  const task = pendingWrite.then(() => saveEntryInternal(entry));
+  pendingWrite = task.catch(() => {});
+  return task;
+}
+
+async function saveEntryInternal(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return { ok: false, implemented: true, message: 'saveEntry requires an object.' };
   }
   const store = await loadStore();
