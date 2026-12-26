@@ -6,16 +6,16 @@ Independent, non-blocking computer vision pipeline supporting **both** complete 
 
 ## Architecture
 
-- **[grounder.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/grounder.py)** (`VisionGrounder`):
+- **[grounder.py](grounder.py)** (`VisionGrounder`):
   - Runs plain-English grounding on a **background daemon thread** so the per-frame segmentation loop never blocks waiting for slow VLM/LLM API responses.
   - Supports **Live VLM API mode** (OpenAI-compatible `chat/completions` or Gemini REST `generateContent`) via `VISION_API_URL`, `VISION_API_KEY`, `VISION_MODEL`, and `VISION_API_FORMAT`.
   - Includes **Offline / Mock mode** (`--grounding-mode mock` or automatic when no key is set) and **JSON replay mode** (`--grounding-file <file.json>`).
-- **[segmenter_tracker.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/segmenter_tracker.py)** (`SegmenterTracker`, `VisionPipeline`):
+- **[segmenter_tracker.py](segmenter_tracker.py)** (`SegmenterTracker`, `VisionPipeline`):
   - Learns a discriminative foreground-vs-background HSV likelihood LUT + Lab distance model from the grounded region core and outer background ring.
   - Segments each frame inside a velocity-predicted ROI (expanding to full-frame on recovery), cleans the mask with morphological open (`3×3`) + close (`5×5`) + 8-connected component filtering, rejects teleport spikes and low-confidence background noise, and computes **centroid**, **tight AABB**, **oriented bounding box**, **principal-axis angle $\theta$** (from second-order central image moments), and **area** directly from the cleaned binary mask.
-- **[runner.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/runner.py)**:
+- **[runner.py](runner.py)**:
   - Dual-mode CLI producing `out/tracks.jsonl` and `out/annotated.mp4` (mask tint, contour, AABB + OBB, centroid crosshair, principal-axis arrow, status badge, FPS, VLM sync age).
-- **[test_and_benchmark.py](file:///Users/abhijeetjha/project-atlas/candidate/vision/test_and_benchmark.py)**:
+- **[test_and_benchmark.py](test_and_benchmark.py)**:
   - Synthetic rotated-shape geometry unit test, dual-mode sample clip test (`TRACKING` / `REACQUIRING` / `LOST`), and 240-frame CPU FPS benchmark.
 
 ---
@@ -23,7 +23,7 @@ Independent, non-blocking computer vision pipeline supporting **both** complete 
 ## Quick Setup (< 2 Minutes)
 
 ```bash
-cd /Users/abhijeetjha/project-atlas/candidate/vision
+cd candidate/vision
 pip3 install -r requirements.txt
 ```
 
